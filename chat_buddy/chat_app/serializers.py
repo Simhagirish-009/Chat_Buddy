@@ -1,0 +1,117 @@
+import re
+
+from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.db.models import Q
+from rest_framework import serializers
+from rest_framework.exceptions import AuthenticationFailed
+
+from .models import Conversation, Message
+
+User = get_user_model()
+
+
+class UserSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ["id", "username", "display_name", "email", "phone_number"]
+        read_only_fields = ["id", "username"]
+
+
+class RegisterSerializer(serializers.ModelSerializer):
+    password = serializers.CharField(write_only=True, validators=[validate_password])
+    password2 = serializers.CharField(write_only=True)
+
+    class Meta:
+        model = User
+        fields = ["username", "display_name", "email", "phone_number", "password", "password2"]
+        extra_kwargs = {
+            "email": {"required": False, "allow_blank": True, "allow_null": True},
+            "phone_number": {"required": False, "allow_blank": True, "allow_null": True},
+            "display_name": {"required": False},
+        }
+
+    def validate_email(self, value):
+        value = (value or "").strip().lower()
+        if not value:
+            return None
+        if User.objects.filter(email__iexact=value).exists():
+            raise serializers.ValidationError("This email is already registered.")
+        return value
+
+    def validate_phone_number(self, value):
+        value = re.sub(r"[\s-]", "", value or "")
+        if not value:
+            return None
+        if not re.fullmatch(r"\+?\d{7,15}", value):
+            raise serializers.ValidationError("Enter a valid phone number.")
+        if User.objects.filter(phone_number=value).exists():
+            raise serializers.ValidationError("This phone number is already registered.")
+        return value
+
+    def validate(self, attrs):
+        if attrs["password"] != attrs["password2"]:
+            raise serializers.ValidationError({"password2": "Passwords do not match."})
+        if not attrs.get("email") and not attrs.get("phone_number"):
+            raise serializers.ValidationError("Provide an email or a phone number.")
+        return attrs
+
+    def create(self, validated_data):
+        validated_data.pop("password2")
+        password = validated_data.pop("password")
+        validated_data["display_name"] = (
+            validated_data.get("display_name") or validated_data["username"]
+        )
+        user = User(**validated_data)
+        user.set_password(password)
+        user.save()
+        return user
+
+
+class LoginSerializer(serializers.Serializer):
+    identifier = serializers.CharField()
+    password = serializers.CharField(write_only=True, trim_whitespace=False)
+
+    def validate(self, attrs):
+        identifier = attrs["identifier"].strip()
+        phone = re.sub(r"[\s-]", "", identifier)
+        user = User.objects.filter(
+            Q(username=identifier) | Q(email__iexact=identifier) | Q(phone_number=phone)
+        ).first()
+
+        authed = (
+            authenticate(
+                self.context.get("request"),
+                username=user.username,
+                password=attrs["password"],
+            )
+            if user
+            else None
+        )
+        if authed is None:
+            raise AuthenticationFailed("Invalid credentials.")
+        attrs["user"] = authed
+        return attrs
+
+
+class MessageSerializer(serializers.ModelSerializer):
+    sender = UserSerializer(read_only=True)
+
+    class Meta:
+        model = Message
+        fields = ["id", "conversation", "sender", "body", "created_at"]
+        read_only_fields = ["id", "conversation", "sender", "created_at"]
+
+
+class ConversationSerializer(serializers.ModelSerializer):
+    members = UserSerializer(many=True, read_only=True)
+    last_message = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Conversation
+        fields = ["id", "title", "is_group", "members", "last_message", "created_at"]
+        read_only_fields = fields
+
+    def get_last_message(self, obj):
+        msg = obj.messages.select_related("sender").order_by("-created_at").first()
+        return MessageSerializer(msg).data if msg else None
