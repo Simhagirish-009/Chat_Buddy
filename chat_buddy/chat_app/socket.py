@@ -8,8 +8,8 @@ from django.contrib.auth import get_user_model
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import AccessToken
 
-from .models import Conversation, Message
-from .serializers import MessageSerializer
+from .models import Conversation, Message, MessageReaction
+from .serializers import MessageSerializer, build_reactions_summary
 
 User = get_user_model()
 
@@ -104,10 +104,58 @@ def create_socket_message_sync(user_id, conversation_id, body):
     return msg_data, member_ids, None
 
 
+def toggle_socket_reaction_sync(user_id, message_id, emoji):
+    parsed_user = _parse_uuid(user_id)
+    parsed_msg = _parse_uuid(message_id)
+    if parsed_user is None or parsed_msg is None:
+        return None, "Invalid user or message ID."
+
+    clean_emoji = emoji.strip() if isinstance(emoji, str) else ""
+    if not clean_emoji or len(clean_emoji) > 16:
+        return None, "Invalid emoji reaction."
+
+    msg = (
+        Message.objects.select_related("conversation")
+        .filter(pk=parsed_msg, conversation__members__id=parsed_user)
+        .first()
+    )
+    if msg is None:
+        return None, "Message not found or access denied."
+
+    user = User.objects.filter(pk=parsed_user, is_active=True).first()
+    if user is None:
+        return None, "Authenticated user not found."
+
+    existing = MessageReaction.objects.filter(
+        message=msg, user=user, emoji=clean_emoji
+    ).first()
+    if existing:
+        existing.delete()
+        active = False
+    else:
+        MessageReaction.objects.create(message=msg, user=user, emoji=clean_emoji)
+        active = True
+
+    msg = Message.objects.prefetch_related("reactions__user").get(pk=msg.pk)
+    payload = {
+        "conversation_id": str(msg.conversation_id),
+        "message_id": str(msg.id),
+        "message_sender_id": str(msg.sender_id) if msg.sender_id else None,
+        "message_preview": msg.body[:60],
+        "emoji": clean_emoji,
+        "active": active,
+        "actor_id": str(user.id),
+        "actor_name": user.display_name or user.username,
+        "reactions": build_reactions_summary(msg),
+    }
+    return payload, None
+
+
 authenticate_socket_token = sync_to_async(authenticate_socket_token_sync)
 get_user_conversation_ids = sync_to_async(get_user_conversation_ids_sync)
 is_conversation_member = sync_to_async(is_conversation_member_sync)
 create_socket_message = sync_to_async(create_socket_message_sync)
+toggle_socket_reaction = sync_to_async(toggle_socket_reaction_sync)
 
 
 async def broadcast_message(msg_data, member_ids):
@@ -176,3 +224,24 @@ async def send_message(sid, data):
     await sio.enter_room(sid, f"conv:{msg_data['conversation']}")
     await broadcast_message(msg_data, member_ids)
     return {"ok": True, "message": msg_data}
+
+
+@sio.event
+async def toggle_reaction(sid, data):
+    session = await sio.get_session(sid)
+    user_id = (session or {}).get("user_id")
+    if not user_id:
+        return {"ok": False, "error": "Authentication required."}
+
+    message_id = (data or {}).get("message_id")
+    emoji = (data or {}).get("emoji")
+    payload, error = await toggle_socket_reaction(user_id, message_id, emoji)
+    if error:
+        return {"ok": False, "error": error}
+
+    await sio.emit(
+        "message_reaction_updated",
+        payload,
+        room=f"conv:{payload['conversation_id']}",
+    )
+    return {"ok": True, **payload}

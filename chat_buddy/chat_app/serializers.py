@@ -94,13 +94,30 @@ class LoginSerializer(serializers.Serializer):
         return attrs
 
 
+def build_reactions_summary(message):
+    grouped = {}
+    for reaction in message.reactions.all():
+        entry = grouped.setdefault(
+            reaction.emoji,
+            {"emoji": reaction.emoji, "count": 0, "user_ids": [], "users": []},
+        )
+        entry["count"] += 1
+        entry["user_ids"].append(str(reaction.user_id))
+        entry["users"].append(reaction.user.display_name or reaction.user.username)
+    return list(grouped.values())
+
+
 class MessageSerializer(serializers.ModelSerializer):
     sender = UserSerializer(read_only=True)
+    reactions = serializers.SerializerMethodField()
 
     class Meta:
         model = Message
-        fields = ["id", "conversation", "sender", "body", "created_at"]
-        read_only_fields = ["id", "conversation", "sender", "created_at"]
+        fields = ["id", "conversation", "sender", "body", "reactions", "created_at"]
+        read_only_fields = ["id", "conversation", "sender", "reactions", "created_at"]
+
+    def get_reactions(self, obj):
+        return build_reactions_summary(obj)
 
 
 class ConversationSerializer(serializers.ModelSerializer):

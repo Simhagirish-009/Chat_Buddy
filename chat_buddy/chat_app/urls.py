@@ -6,6 +6,7 @@ from .views import (
     LoginView,
     LogoutView,
     MessageListCreateView,
+    MessageReactionToggleView,
     MeView,
     RegisterView,
     UserListView,
@@ -23,5 +24,10 @@ urlpatterns = [
         "conversations/<uuid:conversation_id>/messages/",
         MessageListCreateView.as_view(),
         name="conversation_messages",
+    ),
+    path(
+        "messages/<uuid:message_id>/reactions/",
+        MessageReactionToggleView.as_view(),
+        name="message_reactions",
     ),
 ]

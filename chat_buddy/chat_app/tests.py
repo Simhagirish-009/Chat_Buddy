@@ -8,7 +8,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import Conversation, Message
+from .models import Conversation, Message, MessageReaction
 from .socket import (
     _get_cors_allowed_origins,
     authenticate_socket_token_sync,
@@ -17,6 +17,7 @@ from .socket import (
     join_conversation,
     send_message,
     sio,
+    toggle_socket_reaction_sync,
 )
 
 User = get_user_model()
@@ -233,3 +234,46 @@ class ChatAuthorizationTests(APITestCase):
             mock_emit.assert_any_await(
                 "new_message", send_res["message"], room=f"conv:{conv.id}"
             )
+
+    def test_message_reactions_rest_and_socket_sync(self):
+        conv = Conversation.objects.create(is_group=False, created_by=self.asha)
+        conv.members.add(self.asha, self.maya)
+        msg = Message.objects.create(conversation=conv, sender=self.asha, body="Nice!")
+
+        # Outsider cannot react
+        payload, err = toggle_socket_reaction_sync(self.outsider.id, msg.id, "👍")
+        self.assertIsNone(payload)
+        self.assertIsNotNone(err)
+
+        url = reverse("message_reactions", kwargs={"message_id": msg.id})
+        self.client.force_authenticate(user=self.outsider)
+        self.assertEqual(
+            self.client.post(url, {"emoji": "👍"}, format="json").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # Members can add and toggle off reactions
+        self.client.force_authenticate(user=self.asha)
+        res1 = self.client.post(url, {"emoji": "👍"}, format="json")
+        self.assertEqual(res1.status_code, status.HTTP_200_OK)
+        self.assertTrue(res1.data["active"])
+        self.assertEqual(res1.data["reactions"][0]["count"], 1)
+
+        self.client.force_authenticate(user=self.maya)
+        res2 = self.client.post(url, {"emoji": "👍"}, format="json")
+        self.assertEqual(res2.status_code, status.HTTP_200_OK)
+        self.assertEqual(res2.data["reactions"][0]["count"], 2)
+        self.assertEqual(MessageReaction.objects.filter(message=msg).count(), 2)
+
+        # Toggle off for Maya
+        res3 = self.client.post(url, {"emoji": "👍"}, format="json")
+        self.assertFalse(res3.data["active"])
+        self.assertEqual(res3.data["reactions"][0]["count"], 1)
+
+        # Message list includes grouped reactions
+        list_res = self.client.get(
+            reverse("conversation_messages", kwargs={"conversation_id": conv.id})
+        )
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(list_res.data[0]["reactions"][0]["emoji"], "👍")
+        self.assertEqual(list_res.data[0]["reactions"][0]["count"], 1)

@@ -13,7 +13,12 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import Conversation, Message
 from .permissions import IsConversationMember
-from .socket import broadcast_message, serialize_message, sio
+from .socket import (
+    broadcast_message,
+    serialize_message,
+    sio,
+    toggle_socket_reaction_sync,
+)
 from .serializers import (
     ConversationSerializer,
     LoginSerializer,
@@ -158,7 +163,11 @@ class MessageListCreateView(generics.ListCreateAPIView):
 
     def get_queryset(self):
         conv = self._get_conversation()
-        return conv.messages.select_related("sender").order_by("created_at")
+        return (
+            conv.messages.select_related("sender")
+            .prefetch_related("reactions__user")
+            .order_by("created_at")
+        )
 
     def perform_create(self, serializer):
         conv = self._get_conversation()
@@ -166,3 +175,27 @@ class MessageListCreateView(generics.ListCreateAPIView):
         if sio.eio.sockets:
             member_ids = [str(uid) for uid in conv.members.values_list("id", flat=True)]
             async_to_sync(broadcast_message)(serialize_message(msg), member_ids)
+
+
+class MessageReactionToggleView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, message_id):
+        payload, error = toggle_socket_reaction_sync(
+            request.user.id, message_id, request.data.get("emoji")
+        )
+        if error:
+            code = (
+                status.HTTP_403_FORBIDDEN
+                if "denied" in error.lower() or "not found" in error.lower()
+                else status.HTTP_400_BAD_REQUEST
+            )
+            return Response({"detail": error}, status=code)
+
+        if sio.eio.sockets:
+            async_to_sync(sio.emit)(
+                "message_reaction_updated",
+                payload,
+                room=f"conv:{payload['conversation_id']}",
+            )
+        return Response(payload, status=status.HTTP_200_OK)

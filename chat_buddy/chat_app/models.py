@@ -47,3 +47,27 @@ class Message(models.Model):
 
     def __str__(self):
         return f"{self.sender}: {self.body[:30]}"
+
+
+class MessageReaction(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    message = models.ForeignKey(
+        Message, on_delete=models.CASCADE, related_name="reactions"
+    )
+    user = models.ForeignKey(
+        UserRef, on_delete=models.CASCADE, related_name="message_reactions"
+    )
+    emoji = models.CharField(max_length=16)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["message", "user", "emoji"],
+                name="unique_message_user_emoji",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.user} reacted {self.emoji} on {self.message_id}"
