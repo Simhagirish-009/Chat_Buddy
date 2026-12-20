@@ -6,7 +6,7 @@ from django.db.models import Q
 from rest_framework import serializers
 from rest_framework.exceptions import AuthenticationFailed
 
-from .models import Conversation, Message
+from .models import Conversation, Message, MessageAttachment
 
 User = get_user_model()
 
@@ -107,14 +107,66 @@ def build_reactions_summary(message):
     return list(grouped.values())
 
 
+def build_message_preview(message):
+    text = (message.body or "").strip()
+    if text:
+        return text[:60]
+    attachments = list(message.attachments.all())
+    if not attachments:
+        return ""
+    if len(attachments) == 1:
+        att = attachments[0]
+        label_map = {
+            MessageAttachment.MEDIA_IMAGE: "📷 Photo",
+            MessageAttachment.MEDIA_VIDEO: "🎬 Video",
+            MessageAttachment.MEDIA_AUDIO: "🎵 Audio",
+            MessageAttachment.MEDIA_FILE: f"📎 {att.file_name}",
+        }
+        return label_map.get(att.media_type, f"📎 {att.file_name}")[:60]
+    return f"📎 {len(attachments)} attachments"
+
+
+class MessageAttachmentSerializer(serializers.ModelSerializer):
+    url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = MessageAttachment
+        fields = ["id", "file_name", "file_size", "content_type", "media_type", "url"]
+        read_only_fields = fields
+
+    def get_url(self, obj):
+        if not obj.file:
+            return ""
+        url = obj.file.url
+        request = self.context.get("request")
+        return request.build_absolute_uri(url) if request else url
+
+
 class MessageSerializer(serializers.ModelSerializer):
     sender = UserSerializer(read_only=True)
+    body = serializers.CharField(required=False, allow_blank=True, default="")
+    attachments = MessageAttachmentSerializer(many=True, read_only=True)
     reactions = serializers.SerializerMethodField()
 
     class Meta:
         model = Message
-        fields = ["id", "conversation", "sender", "body", "reactions", "created_at"]
-        read_only_fields = ["id", "conversation", "sender", "reactions", "created_at"]
+        fields = [
+            "id",
+            "conversation",
+            "sender",
+            "body",
+            "attachments",
+            "reactions",
+            "created_at",
+        ]
+        read_only_fields = [
+            "id",
+            "conversation",
+            "sender",
+            "attachments",
+            "reactions",
+            "created_at",
+        ]
 
     def get_reactions(self, obj):
         return build_reactions_summary(obj)
@@ -130,5 +182,10 @@ class ConversationSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_last_message(self, obj):
-        msg = obj.messages.select_related("sender").order_by("-created_at").first()
-        return MessageSerializer(msg).data if msg else None
+        msg = (
+            obj.messages.select_related("sender")
+            .prefetch_related("attachments", "reactions__user")
+            .order_by("-created_at")
+            .first()
+        )
+        return MessageSerializer(msg, context=self.context).data if msg else None

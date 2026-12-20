@@ -3,10 +3,21 @@ import { Button, Form, ListGroup, Modal } from 'react-bootstrap'
 import { Link, useNavigate } from 'react-router-dom'
 import AvatarCircle from '../components/AvatarCircle'
 import EmojiPicker from '../components/EmojiPicker'
+import {
+  MediaLightboxModal,
+  MessageAttachments,
+  PendingAttachmentsTray,
+} from '../components/MediaAttachments'
 import { NotificationCenter, NotificationToasts } from '../components/NotificationCenter'
 import { getInitials, useAuth, useTheme } from '../context/appContext'
-import api from '../services/api'
+import api, { sendMultimediaMessage } from '../services/api'
 import { QUICK_REACTIONS } from '../services/emojis'
+import {
+  ACCEPTED_MEDIA_TYPES,
+  classifyClientMediaType,
+  formatMessagePreview,
+  validateSelectedFiles,
+} from '../services/media'
 import {
   getNotificationPermission,
   loadNotificationPrefs,
@@ -118,7 +129,8 @@ function mapApiMessage(m, currentUserId) {
     id: m.id,
     senderName: m.sender?.display_name || m.sender?.username || 'User',
     mine: m.sender?.id === currentUserId,
-    body: m.body,
+    body: m.body || '',
+    attachments: Array.isArray(m.attachments) ? m.attachments : [],
     time: formatTime(m.created_at),
     reactions: Array.isArray(m.reactions) ? m.reactions : [],
   }
@@ -135,7 +147,7 @@ function mapApiConversation(c, idx, currentUserId) {
     subtitle: c.is_group
       ? c.members.map((m) => m.display_name || m.username).join(', ')
       : `@${others[0]?.username || 'user'}`,
-    lastPreview: c.last_message?.body || 'No messages yet',
+    lastPreview: c.last_message ? formatMessagePreview(c.last_message) : 'No messages yet',
     lastTime: formatTime(c.last_message?.created_at || c.created_at),
     unreadCount: 0,
   }
@@ -165,6 +177,10 @@ export default function ChatsPage() {
   )
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState(null)
+  const [pendingFiles, setPendingFiles] = useState([])
+  const [uploadProgress, setUploadProgress] = useState(null)
+  const [isDragging, setIsDragging] = useState(false)
+  const [previewAttachment, setPreviewAttachment] = useState(null)
 
   const [showComposerEmoji, setShowComposerEmoji] = useState(false)
   const [reactionPickerMsgId, setReactionPickerMsgId] = useState(null)
@@ -191,6 +207,9 @@ export default function ChatsPage() {
 
   const endRef = useRef(null)
   const inputRef = useRef(null)
+  const fileInputRef = useRef(null)
+  const dragDepthRef = useRef(0)
+  const pendingFilesRef = useRef(pendingFiles)
   const socketRef = useRef(null)
   const selectedIdRef = useRef(selectedId)
   const chatsRef = useRef(chats)
@@ -205,13 +224,17 @@ export default function ChatsPage() {
     chatsRef.current = chats
     userIdRef.current = user?.id
     notifPrefsRef.current = notifPrefs
-  }, [selectedId, chats, user?.id, notifPrefs])
+    pendingFilesRef.current = pendingFiles
+  }, [selectedId, chats, user?.id, notifPrefs, pendingFiles])
 
   useEffect(() => {
     const timers = toastTimersRef.current
     return () => {
       timers.forEach((timerId) => clearTimeout(timerId))
       timers.clear()
+      pendingFilesRef.current.forEach((item) => {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+      })
     }
   }, [])
 
@@ -311,6 +334,7 @@ export default function ChatsPage() {
       }
 
       const targetChat = chatsRef.current.find((c) => c.id === msg.conversation)
+      const previewText = formatMessagePreview(msg)
 
       setChats((prev) => {
         const idx = prev.findIndex((c) => c.id === msg.conversation)
@@ -318,7 +342,7 @@ export default function ChatsPage() {
         const shouldIncrementUnread = !isFromMe && !alreadySeen && !isViewingActive
         const updated = {
           ...prev[idx],
-          lastPreview: msg.body,
+          lastPreview: previewText,
           lastTime: formatTime(msg.created_at),
           unreadCount: shouldIncrementUnread
             ? (prev[idx].unreadCount || 0) + 1
@@ -337,7 +361,7 @@ export default function ChatsPage() {
           senderName,
           color: targetChat?.color || '#7c6cf6',
           title: targetChat?.is_group ? `${senderName} in ${chatTitle}` : chatTitle,
-          body: msg.body,
+          body: previewText,
           time: formatTime(msg.created_at),
         })
       }
@@ -661,19 +685,112 @@ export default function ChatsPage() {
     })
   }
 
+  const handleFilesAdded = useCallback(
+    (fileList) => {
+      if (!fileList?.length) return
+      const { accepted, errors } = validateSelectedFiles(
+        fileList,
+        pendingFilesRef.current.length
+      )
+      if (errors.length) {
+        setSendError(errors[0])
+      } else if (sendError) {
+        setSendError(null)
+      }
+      if (!accepted.length) return
+
+      const nextItems = accepted.map((file) => {
+        const mediaType = classifyClientMediaType(file)
+        return {
+          id: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          file,
+          fileName: file.name,
+          fileSize: file.size,
+          contentType: file.type || 'application/octet-stream',
+          mediaType,
+          previewUrl: mediaType === 'image' ? URL.createObjectURL(file) : null,
+        }
+      })
+      setPendingFiles((prev) => [...prev, ...nextItems])
+    },
+    [sendError]
+  )
+
+  const removePendingFile = useCallback((id) => {
+    setPendingFiles((prev) => {
+      const target = prev.find((item) => item.id === id)
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+      return prev.filter((item) => item.id !== id)
+    })
+  }, [])
+
+  const handleDragEnter = (e) => {
+    if (!activeChat) return
+    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+    e.preventDefault()
+    dragDepthRef.current += 1
+    setIsDragging(true)
+  }
+
+  const handleDragOver = (e) => {
+    if (!activeChat) return
+    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+  }
+
+  const handleDragLeave = (e) => {
+    if (!activeChat) return
+    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+    e.preventDefault()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) {
+      setIsDragging(false)
+    }
+  }
+
+  const handleDrop = (e) => {
+    if (!activeChat) return
+    e.preventDefault()
+    dragDepthRef.current = 0
+    setIsDragging(false)
+    if (e.dataTransfer?.files?.length) {
+      handleFilesAdded(e.dataTransfer.files)
+    }
+  }
+
+  const handleInputPaste = (e) => {
+    const files = Array.from(e.clipboardData?.files || [])
+    if (files.length > 0) {
+      e.preventDefault()
+      handleFilesAdded(files)
+    }
+  }
+
   const handleSend = async (e) => {
     e.preventDefault()
     const text = draft.trim()
-    if (!text || !activeChat || sending) return
+    const attachmentsToSend = pendingFiles
+    if ((!text && attachmentsToSend.length === 0) || !activeChat || sending) return
     setShowComposerEmoji(false)
 
     if (isDemoMode) {
+      const demoAttachments = attachmentsToSend.map((item) => ({
+        id: `att-${item.id}`,
+        file_name: item.fileName,
+        file_size: item.fileSize,
+        content_type: item.contentType,
+        media_type: item.mediaType,
+        url: item.previewUrl || URL.createObjectURL(item.file),
+      }))
       setDraft('')
+      setPendingFiles([])
       const newMsg = {
         id: `m-${Date.now()}`,
         senderName: 'You',
         mine: true,
         body: text,
+        attachments: demoAttachments,
         time: formatTime(new Date().toISOString()),
         reactions: [],
       }
@@ -688,18 +805,41 @@ export default function ChatsPage() {
     setSending(true)
     setSendError(null)
     try {
-      const ack = await sendSocketMessage(socketRef.current, activeChat.id, text)
-      if (ack?.ok && ack.message) {
+      if (attachmentsToSend.length > 0) {
+        setUploadProgress(0)
+        const res = await sendMultimediaMessage(activeChat.id, {
+          body: text,
+          files: attachmentsToSend.map((item) => item.file),
+          onUploadProgress: setUploadProgress,
+        })
+        attachmentsToSend.forEach((item) => {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+        })
+        setPendingFiles([])
         setDraft('')
-        handleIncomingMessage(ack.message)
+        handleIncomingMessage(res.data)
       } else {
-        setSendError(ack?.error || 'Failed to send message via ASGI.')
-        if (socketRef.current && !socketRef.current.connected) {
-          socketRef.current.connect()
+        const ack = await sendSocketMessage(socketRef.current, activeChat.id, text)
+        if (ack?.ok && ack.message) {
+          setDraft('')
+          handleIncomingMessage(ack.message)
+        } else {
+          setSendError(ack?.error || 'Failed to send message via ASGI.')
+          if (socketRef.current && !socketRef.current.connected) {
+            socketRef.current.connect()
+          }
         }
       }
+    } catch (err) {
+      const data = err?.response?.data
+      const apiMsg =
+        (Array.isArray(data?.files) && data.files[0]) ||
+        data?.detail ||
+        'Failed to upload multimedia file(s).'
+      setSendError(apiMsg)
     } finally {
       setSending(false)
+      setUploadProgress(null)
     }
   }
 
@@ -820,7 +960,7 @@ export default function ChatsPage() {
         <div className="flex-grow-1 overflow-auto">
           {filteredChats.map((chat) => {
             const last = chat.messages?.[chat.messages.length - 1]
-            const preview = last ? last.body : chat.lastPreview || 'No messages yet'
+            const preview = last ? formatMessagePreview(last) : chat.lastPreview || 'No messages yet'
             const time = last ? last.time : chat.lastTime || ''
             const unread = chat.unreadCount || 0
             return (
@@ -852,7 +992,22 @@ export default function ChatsPage() {
         </div>
       </aside>
 
-      <section className={`cb-thread ${mobileOpen ? 'd-flex' : 'd-none d-md-flex'}`}>
+      <section
+        className={`cb-thread ${mobileOpen ? 'd-flex' : 'd-none d-md-flex'} ${isDragging ? 'cb-thread-dragging' : ''}`}
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
+        {isDragging && activeChat && (
+          <div className="cb-drop-overlay">
+            <div className="cb-drop-card">
+              <i className="bi bi-cloud-arrow-up fs-1 text-primary mb-2 d-block" />
+              <div className="fw-semibold">Drop multimedia files to attach</div>
+              <small className="text-body-secondary">Images, videos, audio, PDFs & documents (up to 25 MB)</small>
+            </div>
+          </div>
+        )}
         {activeChat ? (
           <>
             <header className="cb-thread-header">
@@ -881,7 +1036,9 @@ export default function ChatsPage() {
               <span className="cb-date-pill">Today</span>
               {displayedMessages.map((msg) => {
                 const reactions = msg.reactions || []
-                const isBigEmoji = isEmojiOnlyShort(msg.body)
+                const attachments = msg.attachments || []
+                const isBigEmoji =
+                  Boolean(msg.body) && attachments.length === 0 && isEmojiOnlyShort(msg.body)
                 return (
                   <div
                     key={msg.id}
@@ -900,8 +1057,18 @@ export default function ChatsPage() {
                             {msg.senderName}
                           </div>
                         )}
-                        <div className={isBigEmoji ? 'cb-emoji-big' : undefined}>{msg.body}</div>
-                        <div className="text-end" style={{ fontSize: '0.72rem', opacity: 0.7 }}>
+                        <MessageAttachments
+                          attachments={attachments}
+                          onOpenPreview={setPreviewAttachment}
+                        />
+                        {msg.body && (
+                          <div
+                            className={`${isBigEmoji ? 'cb-emoji-big' : ''} ${attachments.length > 0 ? 'mt-2' : ''}`.trim() || undefined}
+                          >
+                            {msg.body}
+                          </div>
+                        )}
+                        <div className="text-end mt-1" style={{ fontSize: '0.72rem', opacity: 0.7 }}>
                           {msg.time}
                         </div>
                       </div>
@@ -986,6 +1153,12 @@ export default function ChatsPage() {
                   />
                 </div>
               )}
+              <PendingAttachmentsTray
+                items={pendingFiles}
+                onRemove={removePendingFile}
+                uploadProgress={uploadProgress}
+                sending={sending}
+              />
               <Form onSubmit={handleSend} className="d-flex align-items-center gap-2 position-relative">
                 {showComposerEmoji && (
                   <div className="cb-composer-emoji-anchor">
@@ -995,6 +1168,17 @@ export default function ChatsPage() {
                     />
                   </div>
                 )}
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept={ACCEPTED_MEDIA_TYPES}
+                  className="d-none"
+                  onChange={(e) => {
+                    handleFilesAdded(e.target.files)
+                    e.target.value = ''
+                  }}
+                />
                 <Button
                   type="button"
                   variant="link"
@@ -1005,21 +1189,33 @@ export default function ChatsPage() {
                 >
                   <i className="bi bi-emoji-smile fs-5" />
                 </Button>
+                <Button
+                  type="button"
+                  variant="link"
+                  className="cb-emoji-toggle-btn"
+                  aria-label="Attach multimedia files"
+                  title="Attach photos, videos, audio, or files"
+                  disabled={sending}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <i className="bi bi-paperclip fs-5" />
+                </Button>
                 <Form.Control
                   ref={inputRef}
-                  placeholder="Type a message"
+                  placeholder={pendingFiles.length ? 'Add a caption (optional)' : 'Type a message'}
                   value={draft}
                   onChange={(e) => {
                     setDraft(e.target.value)
                     if (sendError) setSendError(null)
                   }}
+                  onPaste={handleInputPaste}
                   className="cb-pill-input flex-grow-1"
                 />
                 <Button
                   type="submit"
                   className="cb-send-btn"
                   aria-label="Send"
-                  disabled={sending || !draft.trim()}
+                  disabled={sending || (!draft.trim() && pendingFiles.length === 0)}
                 >
                   <i className="bi bi-chevron-right" />
                 </Button>
@@ -1041,6 +1237,11 @@ export default function ChatsPage() {
           dismissToast(toast.id)
         }}
         onDismissToast={dismissToast}
+      />
+
+      <MediaLightboxModal
+        attachment={previewAttachment}
+        onClose={() => setPreviewAttachment(null)}
       />
 
       <Modal show={showNewModal} onHide={() => setShowNewModal(false)} centered>

@@ -31,6 +31,9 @@ api.interceptors.request.use((config) => {
   if (token && token !== 'demo-access-token') {
     config.headers.Authorization = `Bearer ${token}`
   }
+  if (config.data instanceof FormData) {
+    delete config.headers['Content-Type']
+  }
   return config
 })
 
@@ -84,5 +87,22 @@ api.interceptors.response.use(
     return Promise.reject(error)
   }
 )
+
+export function sendMultimediaMessage(conversationId, { body = '', files = [], onUploadProgress } = {}) {
+  const formData = new FormData()
+  if (body) {
+    formData.append('body', body)
+  }
+  files.forEach((file) => {
+    formData.append('files', file)
+  })
+  return api.post(`/conversations/${conversationId}/messages/`, formData, {
+    onUploadProgress: (event) => {
+      if (!onUploadProgress || !event.total) return
+      const percent = Math.min(100, Math.round((event.loaded * 100) / event.total))
+      onUploadProgress(percent)
+    },
+  })
+}
 
 export default api

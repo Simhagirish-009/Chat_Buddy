@@ -1,9 +1,11 @@
 from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.db.models import Max, Q
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
 from rest_framework.exceptions import ValidationError
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
@@ -11,7 +13,8 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import Conversation, Message
+from .media import validate_uploaded_files
+from .models import Conversation, Message, MessageAttachment
 from .permissions import IsConversationMember
 from .socket import (
     broadcast_message,
@@ -109,7 +112,9 @@ class ConversationListCreateView(APIView):
             .order_by("-latest", "-created_at")
             .distinct()
         )
-        return Response(ConversationSerializer(convs, many=True).data)
+        return Response(
+            ConversationSerializer(convs, many=True, context={"request": request}).data
+        )
 
     def post(self, request):
         member_ids = [
@@ -136,7 +141,7 @@ class ConversationListCreateView(APIView):
             )
             if existing:
                 return Response(
-                    ConversationSerializer(existing).data,
+                    ConversationSerializer(existing, context={"request": request}).data,
                     status=status.HTTP_200_OK,
                 )
 
@@ -147,7 +152,7 @@ class ConversationListCreateView(APIView):
         )
         conv.members.add(request.user, *members)
         return Response(
-            ConversationSerializer(conv).data,
+            ConversationSerializer(conv, context={"request": request}).data,
             status=status.HTTP_201_CREATED,
         )
 
@@ -155,6 +160,7 @@ class ConversationListCreateView(APIView):
 class MessageListCreateView(generics.ListCreateAPIView):
     serializer_class = MessageSerializer
     permission_classes = [IsAuthenticated, IsConversationMember]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def _get_conversation(self):
         conv = get_object_or_404(Conversation, pk=self.kwargs["conversation_id"])
@@ -165,16 +171,53 @@ class MessageListCreateView(generics.ListCreateAPIView):
         conv = self._get_conversation()
         return (
             conv.messages.select_related("sender")
-            .prefetch_related("reactions__user")
+            .prefetch_related("attachments", "reactions__user")
             .order_by("created_at")
         )
 
-    def perform_create(self, serializer):
+    def create(self, request, *args, **kwargs):
         conv = self._get_conversation()
-        msg = serializer.save(conversation=conv, sender=self.request.user)
+        raw_body = request.data.get("body", "")
+        body = raw_body.strip() if isinstance(raw_body, str) else ""
+
+        uploaded_files = list(request.FILES.getlist("files"))
+        if not uploaded_files and "file" in request.FILES:
+            uploaded_files = [request.FILES["file"]]
+
+        if not body and not uploaded_files:
+            raise ValidationError({"detail": "Provide a message body or at least one file."})
+
+        validated_files = validate_uploaded_files(uploaded_files)
+
+        with transaction.atomic():
+            msg = Message.objects.create(
+                conversation=conv,
+                sender=request.user,
+                body=body,
+            )
+            for item in validated_files:
+                MessageAttachment.objects.create(
+                    message=msg,
+                    file=item["file"],
+                    file_name=item["file_name"],
+                    file_size=item["file_size"],
+                    content_type=item["content_type"],
+                    media_type=item["media_type"],
+                )
+
+        msg = (
+            Message.objects.select_related("sender")
+            .prefetch_related("attachments", "reactions__user")
+            .get(pk=msg.pk)
+        )
+
         if sio.eio.sockets:
             member_ids = [str(uid) for uid in conv.members.values_list("id", flat=True)]
             async_to_sync(broadcast_message)(serialize_message(msg), member_ids)
+
+        data = MessageSerializer(msg, context={"request": request}).data
+        headers = self.get_success_headers(data)
+        return Response(data, status=status.HTTP_201_CREATED, headers=headers)
 
 
 class MessageReactionToggleView(APIView):

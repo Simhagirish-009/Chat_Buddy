@@ -1,14 +1,16 @@
+import tempfile
 from unittest.mock import AsyncMock, patch
 
 from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import Conversation, Message, MessageReaction
+from .models import Conversation, Message, MessageAttachment, MessageReaction
 from .socket import (
     _get_cors_allowed_origins,
     authenticate_socket_token_sync,
@@ -277,3 +279,112 @@ class ChatAuthorizationTests(APITestCase):
         self.assertEqual(list_res.status_code, status.HTTP_200_OK)
         self.assertEqual(list_res.data[0]["reactions"][0]["emoji"], "👍")
         self.assertEqual(list_res.data[0]["reactions"][0]["count"], 1)
+
+
+@override_settings(REST_FRAMEWORK=TEST_REST, PASSWORD_HASHERS=FAST_HASHERS)
+class MultimediaAttachmentTests(APITestCase):
+    def setUp(self):
+        self.temp_media = tempfile.TemporaryDirectory()
+        self.override = override_settings(MEDIA_ROOT=self.temp_media.name)
+        self.override.enable()
+
+        self.asha = User.objects.create_user(
+            username="asha", email="asha@example.com", password="StrongPassword123!"
+        )
+        self.maya = User.objects.create_user(
+            username="maya", email="maya@example.com", password="StrongPassword123!"
+        )
+        self.outsider = User.objects.create_user(
+            username="outsider", email="out@example.com", password="StrongPassword123!"
+        )
+        self.conv = Conversation.objects.create(is_group=False, created_by=self.asha)
+        self.conv.members.add(self.asha, self.maya)
+        self.msg_url = reverse(
+            "conversation_messages", kwargs={"conversation_id": self.conv.id}
+        )
+
+    def tearDown(self):
+        self.override.disable()
+        self.temp_media.cleanup()
+        super().tearDown()
+
+    def test_upload_image_without_caption_and_range_serve(self):
+        self.client.force_authenticate(user=self.asha)
+        img = SimpleUploadedFile(
+            "sunset.png",
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+            content_type="image/png",
+        )
+        res = self.client.post(self.msg_url, {"files": [img]}, format="multipart")
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data["body"], "")
+        self.assertEqual(len(res.data["attachments"]), 1)
+
+        att = res.data["attachments"][0]
+        self.assertEqual(att["file_name"], "sunset.png")
+        self.assertEqual(att["media_type"], "image")
+        self.assertIn("/media/chat_attachments/", att["url"])
+
+        # Media endpoint serves full content and HTTP 206 byte ranges
+        media_path = att["url"].split("/media/", 1)[1]
+        full_resp = self.client.get(f"/media/{media_path}")
+        self.assertEqual(full_resp.status_code, 200)
+        self.assertEqual(full_resp["Accept-Ranges"], "bytes")
+        b"".join(full_resp.streaming_content)
+
+        range_resp = self.client.get(f"/media/{media_path}", HTTP_RANGE="bytes=0-3")
+        self.assertEqual(range_resp.status_code, 206)
+        self.assertEqual(range_resp["Content-Range"], f"bytes 0-3/{att['file_size']}")
+        self.assertEqual(b"".join(range_resp.streaming_content), b"\x89PNG")
+
+        # Reacting to image-only message generates media preview
+        payload, err = toggle_socket_reaction_sync(
+            self.maya.id, res.data["id"], "❤️"
+        )
+        self.assertIsNone(err)
+        self.assertEqual(payload["message_preview"], "📷 Photo")
+
+    def test_upload_multiple_multimedia_types_with_caption(self):
+        self.client.force_authenticate(user=self.asha)
+        vid = SimpleUploadedFile("clip.mp4", b"ftypmp42", content_type="video/mp4")
+        aud = SimpleUploadedFile("voice.mp3", b"ID3audio", content_type="audio/mpeg")
+        doc = SimpleUploadedFile("notes.pdf", b"%PDF-1.4", content_type="application/pdf")
+
+        res = self.client.post(
+            self.msg_url,
+            {"body": "Check these out", "files": [vid, aud, doc]},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data["body"], "Check these out")
+        types = [a["media_type"] for a in res.data["attachments"]]
+        self.assertEqual(types, ["video", "audio", "file"])
+        self.assertEqual(MessageAttachment.objects.count(), 3)
+
+        # Conversation list exposes last_message with attachments
+        conv_list = self.client.get(reverse("conversations"))
+        self.assertEqual(conv_list.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(conv_list.data[0]["last_message"]["attachments"]), 3)
+
+    def test_upload_validation_and_authorization(self):
+        # Empty payload rejected
+        self.client.force_authenticate(user=self.asha)
+        empty_res = self.client.post(self.msg_url, {}, format="multipart")
+        self.assertEqual(empty_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Unsupported/dangerous file rejected
+        bad_file = SimpleUploadedFile("payload.svg", b"<svg></svg>", content_type="image/svg+xml")
+        bad_res = self.client.post(self.msg_url, {"files": [bad_file]}, format="multipart")
+        self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Oversized file rejected
+        with patch("chat_app.media.MAX_ATTACHMENT_SIZE_BYTES", 5):
+            big_file = SimpleUploadedFile("big.png", b"123456", content_type="image/png")
+            big_res = self.client.post(self.msg_url, {"files": [big_file]}, format="multipart")
+            self.assertEqual(big_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Non-member cannot upload
+        self.client.force_authenticate(user=self.outsider)
+        img = SimpleUploadedFile("pic.jpg", b"jpgbytes", content_type="image/jpeg")
+        forbidden = self.client.post(self.msg_url, {"files": [img]}, format="multipart")
+        self.assertEqual(forbidden.status_code, status.HTTP_403_FORBIDDEN)

@@ -9,7 +9,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import AccessToken
 
 from .models import Conversation, Message, MessageReaction
-from .serializers import MessageSerializer, build_reactions_summary
+from .serializers import MessageSerializer, build_message_preview, build_reactions_summary
 
 User = get_user_model()
 
@@ -136,12 +136,12 @@ def toggle_socket_reaction_sync(user_id, message_id, emoji):
         MessageReaction.objects.create(message=msg, user=user, emoji=clean_emoji)
         active = True
 
-    msg = Message.objects.prefetch_related("reactions__user").get(pk=msg.pk)
+    msg = Message.objects.prefetch_related("attachments", "reactions__user").get(pk=msg.pk)
     payload = {
         "conversation_id": str(msg.conversation_id),
         "message_id": str(msg.id),
         "message_sender_id": str(msg.sender_id) if msg.sender_id else None,
-        "message_preview": msg.body[:60],
+        "message_preview": build_message_preview(msg),
         "emoji": clean_emoji,
         "active": active,
         "actor_id": str(user.id),
